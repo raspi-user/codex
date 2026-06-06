@@ -1192,6 +1192,30 @@
             },
             "method": {
               "enum": [
+                "serverRequest/replay"
+              ],
+              "title": "ServerRequest/replayRequestMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/ServerRequestReplayParams"
+            }
+          },
+          "required": [
+            "id",
+            "method",
+            "params"
+          ],
+          "title": "ServerRequest/replayRequest",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "$ref": "#/definitions/RequestId"
+            },
+            "method": {
+              "enum": [
                 "thread/fork"
               ],
               "title": "Thread/forkRequestMethod",
@@ -12897,6 +12921,158 @@
         }
       ],
       "title": "ServerNotification"
+    },
+    "ServerRequestReplayDenialReason": {
+      "enum": [
+        "tool_not_replayable",
+        "tool_arguments_missing",
+        "turn_not_replayable",
+        "tool_already_completed",
+        "workspace_state_invalid",
+        "replay_not_supported",
+        "request_not_found",
+        "app_server_state_missing",
+        "unsafe_side_effect_risk"
+      ],
+      "type": "string"
+    },
+    "ServerRequestReplayNonRecoverableClassification": {
+      "enum": [
+        "request_not_found",
+        "app_server_state_missing",
+        "turn_not_replayable",
+        "tool_already_completed",
+        "workspace_state_invalid",
+        "unsafe_side_effect_risk"
+      ],
+      "type": "string"
+    },
+    "ServerRequestReplayParams": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "itemId": {
+          "type": "string"
+        },
+        "normalizedToolArguments": true,
+        "originalRequestId": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "replayReason": {
+          "type": "string"
+        },
+        "requestDigest": {
+          "type": "string"
+        },
+        "requestedSchema": true,
+        "serverName": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string"
+        },
+        "toolIdentity": {
+          "type": "string"
+        },
+        "turnId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "itemId",
+        "normalizedToolArguments",
+        "originalRequestId",
+        "replayReason",
+        "requestDigest",
+        "requestedSchema",
+        "serverName",
+        "threadId",
+        "toolIdentity",
+        "turnId"
+      ],
+      "title": "ServerRequestReplayParams",
+      "type": "object"
+    },
+    "ServerRequestReplayResponse": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "oneOf": [
+        {
+          "properties": {
+            "denialReason": {
+              "$ref": "#/definitions/ServerRequestReplayDenialReason"
+            },
+            "itemId": {
+              "type": "string"
+            },
+            "originalRequestId": {
+              "$ref": "#/definitions/RequestId"
+            },
+            "outcome": {
+              "enum": [
+                "denied"
+              ],
+              "type": "string"
+            },
+            "requestDigest": {
+              "type": "string"
+            },
+            "threadId": {
+              "type": "string"
+            },
+            "turnId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "denialReason",
+            "itemId",
+            "originalRequestId",
+            "outcome",
+            "requestDigest",
+            "threadId",
+            "turnId"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "itemId": {
+              "type": "string"
+            },
+            "nonRecoverableClassification": {
+              "$ref": "#/definitions/ServerRequestReplayNonRecoverableClassification"
+            },
+            "originalRequestId": {
+              "$ref": "#/definitions/RequestId"
+            },
+            "outcome": {
+              "enum": [
+                "non_recoverable"
+              ],
+              "type": "string"
+            },
+            "requestDigest": {
+              "type": "string"
+            },
+            "threadId": {
+              "type": "string"
+            },
+            "turnId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "itemId",
+            "nonRecoverableClassification",
+            "originalRequestId",
+            "outcome",
+            "requestDigest",
+            "threadId",
+            "turnId"
+          ],
+          "type": "object"
+        }
+      ],
+      "title": "ServerRequestReplayResponse"
     },
     "ServerRequestResolvedNotification": {
       "$schema": "http://json-schema.org/draft-07/schema#",

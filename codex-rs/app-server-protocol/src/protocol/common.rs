@@ -469,6 +469,11 @@ client_request_definitions! {
         serialization: thread_or_path(params.thread_id, params.path),
         response: v2::ThreadResumeResponse,
     },
+    ServerRequestReplay => "serverRequest/replay" {
+        params: v2::ServerRequestReplayParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::ServerRequestReplayResponse,
+    },
     ThreadFork => "thread/fork" {
         params: v2::ThreadForkParams,
         inspect_params: true,

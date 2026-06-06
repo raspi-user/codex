@@ -20,6 +20,7 @@ use codex_protocol::protocol::ThreadGoalStatus as CoreThreadGoalStatus;
 use codex_protocol::protocol::TokenUsage as CoreTokenUsage;
 use codex_protocol::protocol::TokenUsageInfo as CoreTokenUsageInfo;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use crate::RequestId;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
@@ -430,6 +431,81 @@ pub struct ThreadResumeResponse {
     #[experimental("thread/resume.initialTurnsPage")]
     #[serde(default)]
     pub initial_turns_page: Option<TurnsPage>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ServerRequestReplayParams {
+    pub original_request_id: RequestId,
+    pub thread_id: String,
+    pub turn_id: String,
+    pub item_id: String,
+    pub server_name: String,
+    pub tool_identity: String,
+    pub normalized_tool_arguments: JsonValue,
+    pub requested_schema: JsonValue,
+    pub request_digest: String,
+    pub replay_reason: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export_to = "v2/", rename_all = "snake_case")]
+pub enum ServerRequestReplayDenialReason {
+    ToolNotReplayable,
+    ToolArgumentsMissing,
+    TurnNotReplayable,
+    ToolAlreadyCompleted,
+    WorkspaceStateInvalid,
+    ReplayNotSupported,
+    RequestNotFound,
+    AppServerStateMissing,
+    UnsafeSideEffectRisk,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export_to = "v2/", rename_all = "snake_case")]
+pub enum ServerRequestReplayNonRecoverableClassification {
+    RequestNotFound,
+    AppServerStateMissing,
+    TurnNotReplayable,
+    ToolAlreadyCompleted,
+    WorkspaceStateInvalid,
+    UnsafeSideEffectRisk,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ServerRequestReplayDeniedResponse {
+    pub original_request_id: RequestId,
+    pub thread_id: String,
+    pub turn_id: String,
+    pub item_id: String,
+    pub request_digest: String,
+    pub denial_reason: ServerRequestReplayDenialReason,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ServerRequestReplayNonRecoverableResponse {
+    pub original_request_id: RequestId,
+    pub thread_id: String,
+    pub turn_id: String,
+    pub item_id: String,
+    pub request_digest: String,
+    pub non_recoverable_classification: ServerRequestReplayNonRecoverableClassification,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+#[ts(export_to = "v2/", rename_all = "snake_case")]
+pub enum ServerRequestReplayResponse {
+    Denied(ServerRequestReplayDeniedResponse),
+    NonRecoverable(ServerRequestReplayNonRecoverableResponse),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]

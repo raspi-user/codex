@@ -602,6 +602,15 @@ impl ThreadRequestProcessor {
             .map(|response| Some(response.into()))
     }
 
+    pub(crate) async fn server_request_replay(
+        &self,
+        params: ServerRequestReplayParams,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        self.server_request_replay_inner(params)
+            .await
+            .map(|response| Some(response.into()))
+    }
+
     pub(crate) async fn thread_turns_list(
         &self,
         params: ThreadTurnsListParams,
@@ -665,6 +674,63 @@ impl ThreadRequestProcessor {
 
         Ok((thread_id, thread))
     }
+
+    async fn server_request_replay_inner(
+        &self,
+        params: ServerRequestReplayParams,
+    ) -> Result<ServerRequestReplayResponse, JSONRPCErrorError> {
+        let ServerRequestReplayParams {
+            original_request_id,
+            thread_id,
+            turn_id,
+            item_id,
+            server_name: _,
+            tool_identity: _,
+            normalized_tool_arguments: _,
+            requested_schema: _,
+            request_digest,
+            replay_reason: _,
+        } = params;
+
+        let thread_uuid = ThreadId::from_string(&thread_id)
+            .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
+
+        let has_loaded_thread = self.thread_manager.get_thread(thread_uuid).await.is_ok();
+        let has_persisted_thread = if has_loaded_thread {
+            true
+        } else {
+            self.load_persisted_thread_for_read(thread_uuid, /*include_turns*/ false)
+                .await
+                .map_err(thread_read_view_error)?
+                .is_some()
+        };
+
+        if !has_persisted_thread {
+            return Ok(ServerRequestReplayResponse::NonRecoverable(
+                ServerRequestReplayNonRecoverableResponse {
+                    original_request_id,
+                    thread_id,
+                    turn_id,
+                    item_id,
+                    request_digest,
+                    non_recoverable_classification:
+                        ServerRequestReplayNonRecoverableClassification::RequestNotFound,
+                },
+            ));
+        }
+
+        Ok(ServerRequestReplayResponse::Denied(
+            ServerRequestReplayDeniedResponse {
+                original_request_id,
+                thread_id,
+                turn_id,
+                item_id,
+                request_digest,
+                denial_reason: ServerRequestReplayDenialReason::ReplayNotSupported,
+            },
+        ))
+    }
+
     async fn acquire_thread_list_state_permit(
         &self,
     ) -> Result<SemaphorePermit<'_>, JSONRPCErrorError> {

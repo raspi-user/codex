@@ -17,6 +17,9 @@ use codex_app_server_protocol::InitializeParams;
 use codex_app_server_protocol::InitializeResponse;
 use codex_app_server_protocol::JSONRPCRequest;
 use codex_app_server_protocol::RequestId;
+use codex_app_server_protocol::ServerRequestReplayDenialReason;
+use codex_app_server_protocol::ServerRequestReplayParams;
+use codex_app_server_protocol::ServerRequestReplayResponse;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
 use codex_app_server_protocol::TurnStartParams;
@@ -43,6 +46,7 @@ use opentelemetry_sdk::trace::SdkTracerProvider;
 use opentelemetry_sdk::trace::SpanData;
 use pretty_assertions::assert_eq;
 use serial_test::serial;
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::Path;
@@ -498,6 +502,129 @@ async fn read_thread_started_notification(
             }
         }
     }
+}
+
+#[test]
+fn process_request_recognizes_server_request_replay_json_method() -> Result<()> {
+    run_current_thread_test_with_stack(
+        "server-request-replay-recognized",
+        async move {
+            let mut harness = TracingHarness::new().await?;
+            let start = harness.start_thread(10, None).await;
+            let replay_request = JSONRPCRequest {
+                method: "serverRequest/replay".to_string(),
+                id: RequestId::Integer(11),
+                params: Some(serde_json::to_value(ServerRequestReplayParams {
+                    original_request_id: RequestId::Integer(3),
+                    thread_id: start.thread.id.clone(),
+                    turn_id: "turn_456".to_string(),
+                    item_id: "item_789".to_string(),
+                    server_name: "repoReview".to_string(),
+                    tool_identity: "repoReview.search_text".to_string(),
+                    normalized_tool_arguments: json!({
+                        "query": "needle",
+                    }),
+                    requested_schema: json!({
+                        "type": "object",
+                    }),
+                    request_digest: "digest_denied".to_string(),
+                    replay_reason: "restart_reissue".to_string(),
+                })
+                .expect("serialize replay params")),
+                trace: None,
+            };
+
+            harness
+                .processor
+                .process_request(
+                    TEST_CONNECTION_ID,
+                    replay_request,
+                    &AppServerTransport::Stdio,
+                    Arc::clone(&harness.session),
+                )
+                .await;
+
+            let response: ServerRequestReplayResponse =
+                read_response(&mut harness.outgoing_rx, 11).await;
+            assert_eq!(
+                response,
+                ServerRequestReplayResponse::Denied(
+                    codex_app_server_protocol::ServerRequestReplayDeniedResponse {
+                        original_request_id: RequestId::Integer(3),
+                        thread_id: start.thread.id,
+                        turn_id: "turn_456".to_string(),
+                        item_id: "item_789".to_string(),
+                        request_digest: "digest_denied".to_string(),
+                        denial_reason: ServerRequestReplayDenialReason::ReplayNotSupported,
+                    }
+                )
+            );
+
+            harness.shutdown().await;
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn process_request_returns_non_recoverable_for_missing_replay_thread() -> Result<()> {
+    run_current_thread_test_with_stack(
+        "server-request-replay-missing-thread",
+        async move {
+            let mut harness = TracingHarness::new().await?;
+            let replay_request = JSONRPCRequest {
+                method: "serverRequest/replay".to_string(),
+                id: RequestId::Integer(12),
+                params: Some(serde_json::json!({
+                    "originalRequestId": 4,
+                    "threadId": "00000000-0000-4000-8000-000000000042",
+                    "turnId": "turn_missing",
+                    "itemId": "item_missing",
+                    "serverName": "repoReview",
+                    "toolIdentity": "repoReview.search_text",
+                    "normalizedToolArguments": {
+                        "query": "needle",
+                    },
+                    "requestedSchema": {
+                        "type": "object",
+                    },
+                    "requestDigest": "digest_missing",
+                    "replayReason": "restart_reissue",
+                })),
+                trace: None,
+            };
+
+            harness
+                .processor
+                .process_request(
+                    TEST_CONNECTION_ID,
+                    replay_request,
+                    &AppServerTransport::Stdio,
+                    Arc::clone(&harness.session),
+                )
+                .await;
+
+            let response: ServerRequestReplayResponse =
+                read_response(&mut harness.outgoing_rx, 12).await;
+            assert_eq!(
+                response,
+                ServerRequestReplayResponse::NonRecoverable(
+                    codex_app_server_protocol::ServerRequestReplayNonRecoverableResponse {
+                        original_request_id: RequestId::Integer(4),
+                        thread_id: "00000000-0000-4000-8000-000000000042".to_string(),
+                        turn_id: "turn_missing".to_string(),
+                        item_id: "item_missing".to_string(),
+                        request_digest: "digest_missing".to_string(),
+                        non_recoverable_classification:
+                            codex_app_server_protocol::ServerRequestReplayNonRecoverableClassification::RequestNotFound,
+                    }
+                )
+            );
+
+            harness.shutdown().await;
+            Ok(())
+        },
+    )
 }
 
 async fn wait_for_exported_spans<F>(tracing: &TestTracing, predicate: F) -> Vec<SpanData>

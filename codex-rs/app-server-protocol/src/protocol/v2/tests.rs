@@ -193,6 +193,126 @@ fn thread_resume_response_round_trips_initial_turns_page() {
 }
 
 #[test]
+fn server_request_replay_params_round_trip() {
+    let params = ServerRequestReplayParams {
+        original_request_id: crate::RequestId::Integer(7),
+        thread_id: "thr_123".to_string(),
+        turn_id: "turn_456".to_string(),
+        item_id: "item_789".to_string(),
+        server_name: "repoReview".to_string(),
+        tool_identity: "repoReview.search_text".to_string(),
+        normalized_tool_arguments: json!({
+            "query": "needle",
+        }),
+        requested_schema: json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                },
+            },
+        }),
+        request_digest: "digest_123".to_string(),
+        replay_reason: "restart_reissue".to_string(),
+    };
+
+    assert_eq!(
+        serde_json::to_value(&params).expect("serialize replay params"),
+        json!({
+            "originalRequestId": 7,
+            "threadId": "thr_123",
+            "turnId": "turn_456",
+            "itemId": "item_789",
+            "serverName": "repoReview",
+            "toolIdentity": "repoReview.search_text",
+            "normalizedToolArguments": {
+                "query": "needle",
+            },
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                    },
+                },
+            },
+            "requestDigest": "digest_123",
+            "replayReason": "restart_reissue",
+        })
+    );
+
+    let decoded = serde_json::from_value::<ServerRequestReplayParams>(
+        serde_json::to_value(&params).expect("serialize replay params"),
+    )
+    .expect("deserialize replay params");
+    assert_eq!(decoded, params);
+}
+
+#[test]
+fn server_request_replay_response_round_trips() {
+    let denied = ServerRequestReplayResponse::Denied(ServerRequestReplayDeniedResponse {
+        original_request_id: crate::RequestId::Integer(3),
+        thread_id: "thr_123".to_string(),
+        turn_id: "turn_456".to_string(),
+        item_id: "item_789".to_string(),
+        request_digest: "digest_denied".to_string(),
+        denial_reason: ServerRequestReplayDenialReason::ReplayNotSupported,
+    });
+
+    assert_eq!(
+        serde_json::to_value(&denied).expect("serialize denied replay response"),
+        json!({
+            "outcome": "denied",
+            "originalRequestId": 3,
+            "threadId": "thr_123",
+            "turnId": "turn_456",
+            "itemId": "item_789",
+            "requestDigest": "digest_denied",
+            "denialReason": "replay_not_supported",
+        })
+    );
+
+    let decoded_denied = serde_json::from_value::<ServerRequestReplayResponse>(
+        serde_json::to_value(&denied).expect("serialize denied replay response"),
+    )
+    .expect("deserialize denied replay response");
+    assert_eq!(decoded_denied, denied);
+
+    let non_recoverable = ServerRequestReplayResponse::NonRecoverable(
+        ServerRequestReplayNonRecoverableResponse {
+            original_request_id: crate::RequestId::Integer(4),
+            thread_id: "thr_missing".to_string(),
+            turn_id: "turn_missing".to_string(),
+            item_id: "item_missing".to_string(),
+            request_digest: "digest_missing".to_string(),
+            non_recoverable_classification:
+                ServerRequestReplayNonRecoverableClassification::RequestNotFound,
+        },
+    );
+
+    assert_eq!(
+        serde_json::to_value(&non_recoverable)
+            .expect("serialize non-recoverable replay response"),
+        json!({
+            "outcome": "non_recoverable",
+            "originalRequestId": 4,
+            "threadId": "thr_missing",
+            "turnId": "turn_missing",
+            "itemId": "item_missing",
+            "requestDigest": "digest_missing",
+            "nonRecoverableClassification": "request_not_found",
+        })
+    );
+
+    let decoded_non_recoverable = serde_json::from_value::<ServerRequestReplayResponse>(
+        serde_json::to_value(&non_recoverable)
+            .expect("serialize non-recoverable replay response"),
+    )
+    .expect("deserialize non-recoverable replay response");
+    assert_eq!(decoded_non_recoverable, non_recoverable);
+}
+
+#[test]
 fn thread_turns_items_list_round_trips() {
     let params = ThreadTurnsItemsListParams {
         thread_id: "thr_123".to_string(),
