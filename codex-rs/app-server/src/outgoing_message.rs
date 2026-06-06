@@ -279,6 +279,25 @@ impl OutgoingMessageSender {
         .await
     }
 
+    pub(crate) fn ensure_next_request_id_gt(&self, floor: &RequestId) {
+        let RequestId::Integer(floor) = floor else {
+            return;
+        };
+        let minimum_next_id = floor.saturating_add(1);
+        let mut current = self.next_server_request_id.load(Ordering::Relaxed);
+        while current < minimum_next_id {
+            match self.next_server_request_id.compare_exchange(
+                current,
+                minimum_next_id,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
     fn next_request_id(&self) -> RequestId {
         RequestId::Integer(self.next_server_request_id.fetch_add(1, Ordering::Relaxed))
     }
@@ -1346,5 +1365,36 @@ mod tests {
                 .await
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn ensure_next_request_id_gt_bumps_reissued_request_ids_past_original() {
+        let (tx, _rx) = mpsc::channel::<OutgoingEnvelope>(8);
+        let outgoing = Arc::new(OutgoingMessageSender::new(
+            tx,
+            codex_analytics::AnalyticsEventsClient::disabled(),
+        ));
+        let thread_id = ThreadId::new();
+        let thread_outgoing = ThreadScopedOutgoingMessageSender::new(
+            outgoing.clone(),
+            vec![ConnectionId(1)],
+            thread_id,
+        );
+
+        outgoing.ensure_next_request_id_gt(&RequestId::Integer(7));
+        let (request_id, _waiter) = thread_outgoing
+            .send_request(ServerRequestPayload::DynamicToolCall(
+                DynamicToolCallParams {
+                    thread_id: thread_id.to_string(),
+                    turn_id: "turn-1".to_string(),
+                    call_id: "call-0".to_string(),
+                    namespace: Some("repoReview".to_string()),
+                    tool: "search_text".to_string(),
+                    arguments: json!({ "query": "needle" }),
+                },
+            ))
+            .await;
+
+        assert_eq!(request_id, RequestId::Integer(8));
     }
 }

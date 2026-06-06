@@ -86,6 +86,8 @@ pub fn should_persist_event_msg(ev: &EventMsg) -> bool {
         | EventMsg::EnteredReviewMode(_)
         | EventMsg::ExitedReviewMode(_)
         | EventMsg::McpToolCallEnd(_)
+        | EventMsg::DynamicToolCallRequest(_)
+        | EventMsg::DynamicToolCallResponse(_)
         | EventMsg::ThreadRolledBack(_)
         | EventMsg::TurnAborted(_)
         | EventMsg::TurnStarted(_)
@@ -107,8 +109,6 @@ pub fn should_persist_event_msg(ev: &EventMsg) -> bool {
         | EventMsg::CollabWaitingEnd(_)
         | EventMsg::CollabCloseEnd(_)
         | EventMsg::CollabResumeEnd(_)
-        | EventMsg::DynamicToolCallRequest(_)
-        | EventMsg::DynamicToolCallResponse(_)
         | EventMsg::Warning(_)
         | EventMsg::GuardianWarning(_)
         | EventMsg::RealtimeConversationStarted(_)
@@ -155,5 +155,43 @@ pub fn should_persist_event_msg(ev: &EventMsg) -> bool {
         | EventMsg::CollabWaitingBegin(_)
         | EventMsg::CollabCloseBegin(_)
         | EventMsg::CollabResumeBegin(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_persist_event_msg;
+    use codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem;
+    use codex_protocol::dynamic_tools::DynamicToolCallRequest;
+    use codex_protocol::protocol::DynamicToolCallResponseEvent;
+    use codex_protocol::protocol::EventMsg;
+    use std::time::Duration;
+
+    #[test]
+    fn persists_dynamic_tool_call_request_and_response_events() {
+        let request = EventMsg::DynamicToolCallRequest(DynamicToolCallRequest {
+            turn_id: "turn-1".to_string(),
+            call_id: "call-1".to_string(),
+            namespace: Some("repoReview".to_string()),
+            tool: "search_text".to_string(),
+            arguments: serde_json::json!({ "query": "needle" }),
+            started_at_ms: 1,
+        });
+        assert!(should_persist_event_msg(&request));
+
+        let response = EventMsg::DynamicToolCallResponse(DynamicToolCallResponseEvent {
+            turn_id: "turn-1".to_string(),
+            call_id: "call-1".to_string(),
+            namespace: Some("repoReview".to_string()),
+            tool: "search_text".to_string(),
+            arguments: serde_json::json!({ "query": "needle" }),
+            content_items: vec![DynamicToolCallOutputContentItem::InputText {
+                text: "dynamic-ok".to_string(),
+            }],
+            success: true,
+            duration: Duration::from_millis(5),
+            completed_at_ms: 2,
+        });
+        assert!(should_persist_event_msg(&response));
     }
 }

@@ -250,6 +250,38 @@ fn server_request_replay_params_round_trip() {
 
 #[test]
 fn server_request_replay_response_round_trips() {
+    let reissued = ServerRequestReplayResponse::Reissued(ServerRequestReplayReissuedResponse {
+        original_request_id: crate::RequestId::Integer(3),
+        reissued_request_id: crate::RequestId::Integer(8),
+        thread_id: "thr_123".to_string(),
+        turn_id: "turn_456".to_string(),
+        item_id: "item_789".to_string(),
+        request_digest: "digest_reissued".to_string(),
+        replay_generation: 1,
+        replay_reason: "restart_reissue".to_string(),
+    });
+
+    assert_eq!(
+        serde_json::to_value(&reissued).expect("serialize reissued replay response"),
+        json!({
+            "outcome": "reissued",
+            "originalRequestId": 3,
+            "reissuedRequestId": 8,
+            "threadId": "thr_123",
+            "turnId": "turn_456",
+            "itemId": "item_789",
+            "requestDigest": "digest_reissued",
+            "replayGeneration": 1,
+            "replayReason": "restart_reissue",
+        })
+    );
+
+    let decoded_reissued = serde_json::from_value::<ServerRequestReplayResponse>(
+        serde_json::to_value(&reissued).expect("serialize reissued replay response"),
+    )
+    .expect("deserialize reissued replay response");
+    assert_eq!(decoded_reissued, reissued);
+
     let denied = ServerRequestReplayResponse::Denied(ServerRequestReplayDeniedResponse {
         original_request_id: crate::RequestId::Integer(3),
         thread_id: "thr_123".to_string(),
@@ -278,8 +310,8 @@ fn server_request_replay_response_round_trips() {
     .expect("deserialize denied replay response");
     assert_eq!(decoded_denied, denied);
 
-    let non_recoverable = ServerRequestReplayResponse::NonRecoverable(
-        ServerRequestReplayNonRecoverableResponse {
+    let non_recoverable =
+        ServerRequestReplayResponse::NonRecoverable(ServerRequestReplayNonRecoverableResponse {
             original_request_id: crate::RequestId::Integer(4),
             thread_id: "thr_missing".to_string(),
             turn_id: "turn_missing".to_string(),
@@ -287,12 +319,10 @@ fn server_request_replay_response_round_trips() {
             request_digest: "digest_missing".to_string(),
             non_recoverable_classification:
                 ServerRequestReplayNonRecoverableClassification::RequestNotFound,
-        },
-    );
+        });
 
     assert_eq!(
-        serde_json::to_value(&non_recoverable)
-            .expect("serialize non-recoverable replay response"),
+        serde_json::to_value(&non_recoverable).expect("serialize non-recoverable replay response"),
         json!({
             "outcome": "non_recoverable",
             "originalRequestId": 4,
@@ -305,8 +335,7 @@ fn server_request_replay_response_round_trips() {
     );
 
     let decoded_non_recoverable = serde_json::from_value::<ServerRequestReplayResponse>(
-        serde_json::to_value(&non_recoverable)
-            .expect("serialize non-recoverable replay response"),
+        serde_json::to_value(&non_recoverable).expect("serialize non-recoverable replay response"),
     )
     .expect("deserialize non-recoverable replay response");
     assert_eq!(decoded_non_recoverable, non_recoverable);

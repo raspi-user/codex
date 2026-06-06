@@ -15,7 +15,14 @@ use codex_app_server_protocol::JSONRPCNotification;
 use codex_app_server_protocol::JSONRPCResponse;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::ServerRequest;
+use codex_app_server_protocol::ServerRequestReplayDenialReason;
+use codex_app_server_protocol::ServerRequestReplayParams;
+use codex_app_server_protocol::ServerRequestReplayResponse;
 use codex_app_server_protocol::ThreadItem;
+use codex_app_server_protocol::ThreadReadParams;
+use codex_app_server_protocol::ThreadReadResponse;
+use codex_app_server_protocol::ThreadResumeParams;
+use codex_app_server_protocol::ThreadResumeResponse;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
 use codex_app_server_protocol::TurnStartParams;
@@ -32,6 +39,7 @@ use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio::time::sleep;
 use tokio::time::timeout;
 use wiremock::MockServer;
 
@@ -661,6 +669,401 @@ async fn dynamic_tool_call_round_trip_sends_content_items_to_model() -> Result<(
     );
 
     Ok(())
+}
+
+#[tokio::test]
+async fn server_request_replay_reissued_preserves_correlation_and_refuses_unsafe_replays()
+-> Result<()> {
+    let call_id = "replay-call-1";
+    let tool_namespace = "repoReview";
+    let tool_name = "search_text";
+    let tool_args = json!({ "query": "needle" });
+    let tool_call_arguments = serde_json::to_string(&tool_args)?;
+    let input_schema = json!({
+        "type": "object",
+        "properties": {
+            "query": { "type": "string" }
+        },
+        "required": ["query"],
+        "additionalProperties": false,
+    });
+
+    let responses = vec![
+        responses::sse(vec![
+            responses::ev_response_created("resp-1"),
+            json!({
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "function_call",
+                    "call_id": call_id,
+                    "namespace": tool_namespace,
+                    "name": tool_name,
+                    "arguments": tool_call_arguments,
+                }
+            }),
+            responses::ev_completed("resp-1"),
+        ]),
+        create_final_assistant_message_sse_response("Done")?,
+    ];
+    let server = create_mock_responses_server_sequence_unchecked(responses).await;
+
+    let codex_home = TempDir::new()?;
+    create_config_toml(codex_home.path(), &server.uri())?;
+
+    let dynamic_tool = DynamicToolSpec {
+        namespace: Some(tool_namespace.to_string()),
+        name: tool_name.to_string(),
+        description: "Replayable repo review tool".to_string(),
+        input_schema: input_schema.clone(),
+        defer_loading: false,
+    };
+
+    let thread_id;
+    let turn_id;
+    let original_request_id;
+    let original_params;
+    {
+        let mut primary = TestAppServer::new(codex_home.path()).await?;
+        timeout(DEFAULT_READ_TIMEOUT, primary.initialize()).await??;
+
+        let thread_req = primary
+            .send_thread_start_request(ThreadStartParams {
+                dynamic_tools: Some(vec![dynamic_tool.clone()]),
+                ..Default::default()
+            })
+            .await?;
+        let thread_resp: JSONRPCResponse = timeout(
+            DEFAULT_READ_TIMEOUT,
+            primary.read_stream_until_response_message(RequestId::Integer(thread_req)),
+        )
+        .await??;
+        let ThreadStartResponse { thread, .. } = to_response::<ThreadStartResponse>(thread_resp)?;
+        thread_id = thread.id.clone();
+
+        let turn_req = primary
+            .send_turn_start_request(TurnStartParams {
+                thread_id: thread_id.clone(),
+                client_user_message_id: None,
+                input: vec![V2UserInput::Text {
+                    text: "Run repo review".to_string(),
+                    text_elements: Vec::new(),
+                }],
+                ..Default::default()
+            })
+            .await?;
+        let turn_resp: JSONRPCResponse = timeout(
+            DEFAULT_READ_TIMEOUT,
+            primary.read_stream_until_response_message(RequestId::Integer(turn_req)),
+        )
+        .await??;
+        let TurnStartResponse { turn } = to_response::<TurnStartResponse>(turn_resp)?;
+        turn_id = turn.id.clone();
+
+        let started = wait_for_dynamic_tool_started(&mut primary, call_id).await?;
+        assert_eq!(started.thread_id, thread_id);
+        assert_eq!(started.turn_id, turn_id.clone());
+
+        let request = timeout(
+            DEFAULT_READ_TIMEOUT,
+            primary.read_stream_until_request_message(),
+        )
+        .await??;
+        let (request_id, params) = match request {
+            ServerRequest::DynamicToolCall { request_id, params } => (request_id, params),
+            other => panic!("expected DynamicToolCall request, got {other:?}"),
+        };
+        original_request_id = request_id;
+        original_params = params;
+        wait_for_dynamic_tool_call_materialized(
+            &mut primary,
+            &thread_id,
+            &turn_id,
+            call_id,
+        )
+        .await?;
+    }
+
+    let mut secondary = TestAppServer::new(codex_home.path()).await?;
+    timeout(DEFAULT_READ_TIMEOUT, secondary.initialize()).await??;
+
+    let resume_id = secondary
+        .send_thread_resume_request(ThreadResumeParams {
+            thread_id: thread_id.clone(),
+            ..Default::default()
+        })
+        .await?;
+    let resume_resp: JSONRPCResponse = timeout(
+        DEFAULT_READ_TIMEOUT,
+        secondary.read_stream_until_response_message(RequestId::Integer(resume_id)),
+    )
+    .await??;
+    let ThreadResumeResponse {
+        thread: resumed_thread,
+        ..
+    } = to_response::<ThreadResumeResponse>(resume_resp)?;
+    assert_eq!(resumed_thread.id, thread_id);
+    assert!(resumed_thread.turns.iter().any(|turn| turn.id == turn_id
+        && matches!(
+            turn.status,
+            codex_app_server_protocol::TurnStatus::Interrupted
+        )));
+    secondary.clear_message_buffer();
+
+    let invalid_replay_id = secondary
+        .send_server_request_replay_request(ServerRequestReplayParams {
+            original_request_id: original_request_id.clone(),
+            thread_id: thread_id.clone(),
+            turn_id: "turn_missing".to_string(),
+            item_id: call_id.to_string(),
+            server_name: tool_namespace.to_string(),
+            tool_identity: format!("{tool_namespace}.{tool_name}"),
+            normalized_tool_arguments: tool_args.clone(),
+            requested_schema: input_schema.clone(),
+            request_digest: "digest_invalid".to_string(),
+            replay_reason: "restart_reissue".to_string(),
+        })
+        .await?;
+    let invalid_replay_resp: JSONRPCResponse = timeout(
+        DEFAULT_READ_TIMEOUT,
+        secondary.read_stream_until_response_message(RequestId::Integer(invalid_replay_id)),
+    )
+    .await??;
+    assert_eq!(
+        to_response::<ServerRequestReplayResponse>(invalid_replay_resp)?,
+        ServerRequestReplayResponse::Denied(
+            codex_app_server_protocol::ServerRequestReplayDeniedResponse {
+                original_request_id: original_request_id.clone(),
+                thread_id: thread_id.clone(),
+                turn_id: "turn_missing".to_string(),
+                item_id: call_id.to_string(),
+                request_digest: "digest_invalid".to_string(),
+                denial_reason: ServerRequestReplayDenialReason::ContinuationPointInvalid,
+            }
+        )
+    );
+
+    let mismatched_replay_id = secondary
+        .send_server_request_replay_request(ServerRequestReplayParams {
+            original_request_id: original_request_id.clone(),
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            item_id: call_id.to_string(),
+            server_name: tool_namespace.to_string(),
+            tool_identity: format!("{tool_namespace}.{tool_name}"),
+            normalized_tool_arguments: json!({ "query": "different" }),
+            requested_schema: input_schema.clone(),
+            request_digest: "digest_scope_mismatch".to_string(),
+            replay_reason: "restart_reissue".to_string(),
+        })
+        .await?;
+    let mismatched_replay_resp: JSONRPCResponse = timeout(
+        DEFAULT_READ_TIMEOUT,
+        secondary.read_stream_until_response_message(RequestId::Integer(mismatched_replay_id)),
+    )
+    .await??;
+    assert_eq!(
+        to_response::<ServerRequestReplayResponse>(mismatched_replay_resp)?,
+        ServerRequestReplayResponse::Denied(
+            codex_app_server_protocol::ServerRequestReplayDeniedResponse {
+                original_request_id: original_request_id.clone(),
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.clone(),
+                item_id: call_id.to_string(),
+                request_digest: "digest_scope_mismatch".to_string(),
+                denial_reason: ServerRequestReplayDenialReason::ScopeMismatch,
+            }
+        )
+    );
+
+    let replay_request_id = secondary
+        .send_server_request_replay_request(ServerRequestReplayParams {
+            original_request_id: original_request_id.clone(),
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            item_id: call_id.to_string(),
+            server_name: tool_namespace.to_string(),
+            tool_identity: format!("{tool_namespace}.{tool_name}"),
+            normalized_tool_arguments: tool_args.clone(),
+            requested_schema: input_schema,
+            request_digest: "digest_reissued".to_string(),
+            replay_reason: "restart_reissue".to_string(),
+        })
+        .await?;
+    let replay_resp: JSONRPCResponse = timeout(
+        DEFAULT_READ_TIMEOUT,
+        secondary.read_stream_until_response_message(RequestId::Integer(replay_request_id)),
+    )
+    .await??;
+    let reissued = to_response::<ServerRequestReplayResponse>(replay_resp)?;
+    let reissued_request_id = match reissued {
+        ServerRequestReplayResponse::Reissued(response) => {
+            assert_eq!(response.original_request_id, original_request_id);
+            assert_ne!(response.reissued_request_id, original_request_id);
+            assert_eq!(response.thread_id, thread_id);
+            assert_eq!(response.turn_id, turn_id);
+            assert_eq!(response.item_id, call_id);
+            assert_eq!(response.request_digest, "digest_reissued");
+            assert_eq!(response.replay_generation, 1);
+            assert_eq!(response.replay_reason, "restart_reissue");
+            response.reissued_request_id
+        }
+        other => panic!("expected reissued replay response, got {other:?}"),
+    };
+
+    let replayed_request = timeout(
+        DEFAULT_READ_TIMEOUT,
+        secondary.read_stream_until_request_message(),
+    )
+    .await??;
+    let (observed_request_id, replayed_params) = match replayed_request {
+        ServerRequest::DynamicToolCall { request_id, params } => (request_id, params),
+        other => panic!("expected replayed DynamicToolCall request, got {other:?}"),
+    };
+    assert_eq!(observed_request_id, reissued_request_id);
+    assert_eq!(replayed_params, original_params);
+
+    let duplicate_replay_id = secondary
+        .send_server_request_replay_request(ServerRequestReplayParams {
+            original_request_id: original_request_id.clone(),
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            item_id: call_id.to_string(),
+            server_name: tool_namespace.to_string(),
+            tool_identity: format!("{tool_namespace}.{tool_name}"),
+            normalized_tool_arguments: tool_args.clone(),
+            requested_schema: dynamic_tool.input_schema.clone(),
+            request_digest: "digest_duplicate".to_string(),
+            replay_reason: "restart_reissue".to_string(),
+        })
+        .await?;
+    let duplicate_replay_resp: JSONRPCResponse = timeout(
+        DEFAULT_READ_TIMEOUT,
+        secondary.read_stream_until_response_message(RequestId::Integer(duplicate_replay_id)),
+    )
+    .await??;
+    assert_eq!(
+        to_response::<ServerRequestReplayResponse>(duplicate_replay_resp)?,
+        ServerRequestReplayResponse::Denied(
+            codex_app_server_protocol::ServerRequestReplayDeniedResponse {
+                original_request_id: original_request_id.clone(),
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.clone(),
+                item_id: call_id.to_string(),
+                request_digest: "digest_duplicate".to_string(),
+                denial_reason: ServerRequestReplayDenialReason::RequestAlreadyReplayed,
+            }
+        )
+    );
+
+    let response = DynamicToolCallResponse {
+        content_items: vec![DynamicToolCallOutputContentItem::InputText {
+            text: "dynamic-ok".to_string(),
+        }],
+        success: true,
+    };
+    secondary
+        .send_response(reissued_request_id.clone(), serde_json::to_value(response)?)
+        .await?;
+
+    let completed = wait_for_dynamic_tool_completed(&mut secondary, call_id).await?;
+    let ThreadItem::DynamicToolCall {
+        status,
+        content_items,
+        success,
+        ..
+    } = completed.item
+    else {
+        panic!("expected dynamic tool call item");
+    };
+    assert_eq!(status, DynamicToolCallStatus::Completed);
+    assert_eq!(
+        content_items,
+        Some(vec![DynamicToolCallOutputContentItem::InputText {
+            text: "dynamic-ok".to_string(),
+        }])
+    );
+    assert_eq!(success, Some(true));
+
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        secondary.read_stream_until_notification_message("turn/completed"),
+    )
+    .await??;
+
+    let completed_replay_id = secondary
+        .send_server_request_replay_request(ServerRequestReplayParams {
+            original_request_id: original_request_id.clone(),
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            item_id: call_id.to_string(),
+            server_name: tool_namespace.to_string(),
+            tool_identity: format!("{tool_namespace}.{tool_name}"),
+            normalized_tool_arguments: tool_args,
+            requested_schema: dynamic_tool.input_schema,
+            request_digest: "digest_completed".to_string(),
+            replay_reason: "restart_reissue".to_string(),
+        })
+        .await?;
+    let completed_replay_resp: JSONRPCResponse = timeout(
+        DEFAULT_READ_TIMEOUT,
+        secondary.read_stream_until_response_message(RequestId::Integer(completed_replay_id)),
+    )
+    .await??;
+    assert_eq!(
+        to_response::<ServerRequestReplayResponse>(completed_replay_resp)?,
+        ServerRequestReplayResponse::Denied(
+            codex_app_server_protocol::ServerRequestReplayDeniedResponse {
+                original_request_id,
+                thread_id,
+                turn_id,
+                item_id: call_id.to_string(),
+                request_digest: "digest_completed".to_string(),
+                denial_reason: ServerRequestReplayDenialReason::ToolAlreadyCompleted,
+            }
+        )
+    );
+
+    Ok(())
+}
+
+async fn wait_for_dynamic_tool_call_materialized(
+    mcp: &mut TestAppServer,
+    thread_id: &str,
+    turn_id: &str,
+    item_id: &str,
+) -> Result<()> {
+    for _ in 0..20 {
+        let read_id = mcp
+            .send_thread_read_request(ThreadReadParams {
+                thread_id: thread_id.to_string(),
+                include_turns: true,
+            })
+            .await?;
+        let read_resp: JSONRPCResponse = timeout(
+            DEFAULT_READ_TIMEOUT,
+            mcp.read_stream_until_response_message(RequestId::Integer(read_id)),
+        )
+        .await??;
+        let ThreadReadResponse { thread, .. } = to_response::<ThreadReadResponse>(read_resp)?;
+        let materialized = thread.turns.iter().any(|turn| {
+            turn.id == turn_id
+                && turn.items.iter().any(|item| {
+                    matches!(
+                        item,
+                        ThreadItem::DynamicToolCall { id, status, .. }
+                            if id == item_id && matches!(status, DynamicToolCallStatus::InProgress)
+                    )
+                })
+        });
+        if materialized {
+            return Ok(());
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    anyhow::bail!(
+        "dynamic tool call {item_id} did not materialize in thread {thread_id} turn {turn_id}"
+    );
 }
 
 async fn responses_bodies(server: &MockServer) -> Result<Vec<Value>> {

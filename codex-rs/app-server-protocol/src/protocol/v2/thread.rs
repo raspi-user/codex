@@ -10,6 +10,7 @@ use super::Turn;
 use super::TurnEnvironmentParams;
 use super::TurnItemsView;
 use super::shared::v2_enum_from_core;
+use crate::RequestId;
 use codex_experimental_api_macros::ExperimentalApi;
 use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::Personality;
@@ -20,7 +21,6 @@ use codex_protocol::protocol::ThreadGoalStatus as CoreThreadGoalStatus;
 use codex_protocol::protocol::TokenUsage as CoreTokenUsage;
 use codex_protocol::protocol::TokenUsageInfo as CoreTokenUsageInfo;
 use codex_utils_absolute_path::AbsolutePathBuf;
-use crate::RequestId;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
@@ -459,6 +459,10 @@ pub enum ServerRequestReplayDenialReason {
     ToolAlreadyCompleted,
     WorkspaceStateInvalid,
     ReplayNotSupported,
+    RequestAlreadyReplayed,
+    ContinuationPointInvalid,
+    ScopeMismatch,
+    ReplayMetadataMissing,
     RequestNotFound,
     AppServerStateMissing,
     UnsafeSideEffectRisk,
@@ -501,9 +505,24 @@ pub struct ServerRequestReplayNonRecoverableResponse {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ServerRequestReplayReissuedResponse {
+    pub original_request_id: RequestId,
+    pub reissued_request_id: RequestId,
+    pub thread_id: String,
+    pub turn_id: String,
+    pub item_id: String,
+    pub request_digest: String,
+    pub replay_generation: u32,
+    pub replay_reason: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 #[ts(export_to = "v2/", rename_all = "snake_case")]
 pub enum ServerRequestReplayResponse {
+    Reissued(ServerRequestReplayReissuedResponse),
     Denied(ServerRequestReplayDeniedResponse),
     NonRecoverable(ServerRequestReplayNonRecoverableResponse),
 }

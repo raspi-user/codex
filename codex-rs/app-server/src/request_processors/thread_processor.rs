@@ -679,54 +679,204 @@ impl ThreadRequestProcessor {
         &self,
         params: ServerRequestReplayParams,
     ) -> Result<ServerRequestReplayResponse, JSONRPCErrorError> {
-        let ServerRequestReplayParams {
-            original_request_id,
-            thread_id,
-            turn_id,
-            item_id,
-            server_name: _,
-            tool_identity: _,
-            normalized_tool_arguments: _,
-            requested_schema: _,
-            request_digest,
-            replay_reason: _,
-        } = params;
-
-        let thread_uuid = ThreadId::from_string(&thread_id)
-            .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
-
-        let has_loaded_thread = self.thread_manager.get_thread(thread_uuid).await.is_ok();
-        let has_persisted_thread = if has_loaded_thread {
-            true
-        } else {
-            self.load_persisted_thread_for_read(thread_uuid, /*include_turns*/ false)
-                .await
-                .map_err(thread_read_view_error)?
-                .is_some()
-        };
-
-        if !has_persisted_thread {
-            return Ok(ServerRequestReplayResponse::NonRecoverable(
-                ServerRequestReplayNonRecoverableResponse {
-                    original_request_id,
-                    thread_id,
-                    turn_id,
-                    item_id,
-                    request_digest,
-                    non_recoverable_classification:
-                        ServerRequestReplayNonRecoverableClassification::RequestNotFound,
-                },
+        if replay_missing_metadata(&params) {
+            return Ok(replay_denied(
+                &params,
+                ServerRequestReplayDenialReason::ReplayMetadataMissing,
             ));
         }
 
-        Ok(ServerRequestReplayResponse::Denied(
-            ServerRequestReplayDeniedResponse {
-                original_request_id,
-                thread_id,
-                turn_id,
-                item_id,
-                request_digest,
-                denial_reason: ServerRequestReplayDenialReason::ReplayNotSupported,
+        let Some((identity_server_name, identity_tool_name)) = params.tool_identity.split_once('.')
+        else {
+            return Ok(replay_denied(
+                &params,
+                ServerRequestReplayDenialReason::ReplayMetadataMissing,
+            ));
+        };
+
+        if !replay_allowlisted_tool(identity_server_name, identity_tool_name) {
+            return Ok(replay_denied(
+                &params,
+                ServerRequestReplayDenialReason::ToolNotReplayable,
+            ));
+        }
+
+        if params.server_name != identity_server_name {
+            return Ok(replay_denied(
+                &params,
+                ServerRequestReplayDenialReason::ScopeMismatch,
+            ));
+        }
+
+        let thread_uuid = ThreadId::from_string(&params.thread_id)
+            .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
+
+        let Some(loaded_thread) = self.thread_manager.get_thread(thread_uuid).await.ok() else {
+            let has_persisted_thread = self
+                .thread_read_response_inner(ThreadReadParams {
+                    thread_id: params.thread_id.clone(),
+                    include_turns: false,
+                })
+                .await
+                .is_ok();
+            return Ok(if has_persisted_thread {
+                replay_non_recoverable(
+                    &params,
+                    ServerRequestReplayNonRecoverableClassification::AppServerStateMissing,
+                )
+            } else {
+                replay_non_recoverable(
+                    &params,
+                    ServerRequestReplayNonRecoverableClassification::RequestNotFound,
+                )
+            });
+        };
+
+        let thread_view = match self
+            .thread_read_response_inner(ThreadReadParams {
+                thread_id: params.thread_id.clone(),
+                include_turns: true,
+            })
+            .await
+        {
+            Ok(response) => response.thread,
+            Err(_) => {
+                return Ok(replay_denied(
+                    &params,
+                    ServerRequestReplayDenialReason::ReplayNotSupported,
+                ));
+            }
+        };
+
+        let Some(turn) = thread_view
+            .turns
+            .iter()
+            .find(|turn| turn.id == params.turn_id)
+        else {
+            return Ok(replay_denied(
+                &params,
+                ServerRequestReplayDenialReason::ContinuationPointInvalid,
+            ));
+        };
+        let Some(item) = turn.items.iter().find(|item| item.id() == params.item_id) else {
+            return Ok(replay_denied(
+                &params,
+                ServerRequestReplayDenialReason::ContinuationPointInvalid,
+            ));
+        };
+
+        let (namespace, tool, arguments, status) = match item {
+            ThreadItem::DynamicToolCall {
+                namespace,
+                tool,
+                arguments,
+                status,
+                ..
+            } => (
+                namespace.clone(),
+                tool.clone(),
+                arguments.clone(),
+                status.clone(),
+            ),
+            _ => {
+                return Ok(replay_denied(
+                    &params,
+                    ServerRequestReplayDenialReason::ContinuationPointInvalid,
+                ));
+            }
+        };
+
+        if !replay_scope_matches(&params, namespace.as_deref(), tool.as_str(), &arguments) {
+            return Ok(replay_denied(
+                &params,
+                ServerRequestReplayDenialReason::ScopeMismatch,
+            ));
+        }
+
+        match status {
+            DynamicToolCallStatus::InProgress => {}
+            DynamicToolCallStatus::Completed | DynamicToolCallStatus::Failed => {
+                return Ok(replay_denied(
+                    &params,
+                    ServerRequestReplayDenialReason::ToolAlreadyCompleted,
+                ));
+            }
+        }
+
+        let subscribed_connection_ids = self
+            .thread_state_manager
+            .subscribed_connection_ids(thread_uuid)
+            .await;
+        if subscribed_connection_ids.is_empty() {
+            return Ok(replay_denied(
+                &params,
+                ServerRequestReplayDenialReason::ContinuationPointInvalid,
+            ));
+        }
+
+        let pending_requests = self.outgoing.pending_requests_for_thread(thread_uuid).await;
+        if let Some((pending_request_id, _)) = pending_dynamic_tool_request_for_item(
+            &pending_requests,
+            &params.turn_id,
+            &params.item_id,
+        ) {
+            let denial_reason = if pending_request_id == &params.original_request_id {
+                ServerRequestReplayDenialReason::ContinuationPointInvalid
+            } else {
+                ServerRequestReplayDenialReason::RequestAlreadyReplayed
+            };
+            return Ok(replay_denied(&params, denial_reason));
+        }
+
+        self.outgoing
+            .ensure_next_request_id_gt(&params.original_request_id);
+        let outgoing = ThreadScopedOutgoingMessageSender::new(
+            self.outgoing.clone(),
+            subscribed_connection_ids,
+            thread_uuid,
+        );
+        let replay_call_id = params.item_id.clone();
+        let replay_turn_id = params.turn_id.clone();
+        let replay_namespace = namespace.clone();
+        let replay_tool = tool.clone();
+        let replay_arguments = arguments.clone();
+        let replay_started_at = std::time::Instant::now();
+        let (reissued_request_id, rx) = outgoing
+            .send_request(ServerRequestPayload::DynamicToolCall(
+                DynamicToolCallParams {
+                    thread_id: params.thread_id.clone(),
+                    turn_id: params.turn_id.clone(),
+                    call_id: params.item_id.clone(),
+                    namespace,
+                    tool,
+                    arguments,
+                },
+            ))
+            .await;
+        tokio::spawn(async move {
+            crate::dynamic_tools::on_replayed_call_response(
+                replay_call_id,
+                replay_turn_id,
+                replay_namespace,
+                replay_tool,
+                replay_arguments,
+                replay_started_at,
+                rx,
+                loaded_thread,
+            )
+            .await;
+        });
+
+        Ok(ServerRequestReplayResponse::Reissued(
+            ServerRequestReplayReissuedResponse {
+                original_request_id: params.original_request_id,
+                reissued_request_id,
+                thread_id: params.thread_id,
+                turn_id: params.turn_id,
+                item_id: params.item_id,
+                request_digest: params.request_digest,
+                replay_generation: 1,
+                replay_reason: params.replay_reason,
             },
         ))
     }
@@ -2253,6 +2403,12 @@ impl ThreadRequestProcessor {
                 .await
                 .map_err(|err| thread_read_history_load_error(thread_id, err))?;
             thread.turns = build_api_turns_from_rollout_items(&history.items);
+
+            let thread_state = self.thread_state_manager.thread_state(thread_id).await;
+            let state = thread_state.lock().await;
+            if let Some(active_turn) = state.active_turn_snapshot() {
+                merge_turn_history_with_active_turn(&mut thread.turns, active_turn);
+            }
         }
 
         Ok(())

@@ -21,7 +21,9 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::AdditionalContextEntry;
 use codex_protocol::protocol::AskForApproval;
+use codex_protocol::protocol::DynamicToolCallResponseEvent;
 use codex_protocol::protocol::Event;
+use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::SandboxPolicy;
@@ -430,6 +432,34 @@ impl CodexThread {
             .inject_no_new_turn(items, Some(turn_context.as_ref()))
             .await;
         self.codex.session.flush_rollout().await?;
+        Ok(())
+    }
+
+    pub async fn emit_dynamic_tool_response_event(
+        &self,
+        event: DynamicToolCallResponseEvent,
+    ) -> Result<(), String> {
+        let turn_context = match self
+            .codex
+            .session
+            .turn_context_for_sub_id(&event.turn_id)
+            .await
+        {
+            Some(turn_context) => turn_context,
+            None => self
+                .codex
+                .session
+                .new_default_turn_with_sub_id(event.turn_id.clone())
+                .await,
+        };
+
+        self.codex
+            .session
+            .send_event(
+                turn_context.as_ref(),
+                EventMsg::DynamicToolCallResponse(event),
+            )
+            .await;
         Ok(())
     }
 

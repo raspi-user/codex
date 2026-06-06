@@ -54,6 +54,8 @@ use codex_app_server_protocol::CommandExecWriteParams;
 use codex_app_server_protocol::ConfigWarningNotification;
 use codex_app_server_protocol::ConversationGitInfo;
 use codex_app_server_protocol::ConversationSummary;
+use codex_app_server_protocol::DynamicToolCallParams;
+use codex_app_server_protocol::DynamicToolCallStatus;
 use codex_app_server_protocol::DynamicToolSpec as ApiDynamicToolSpec;
 use codex_app_server_protocol::EnvironmentAddParams;
 use codex_app_server_protocol::EnvironmentAddResponse;
@@ -156,11 +158,14 @@ use codex_app_server_protocol::SandboxMode;
 use codex_app_server_protocol::SendAddCreditsNudgeEmailParams;
 use codex_app_server_protocol::SendAddCreditsNudgeEmailResponse;
 use codex_app_server_protocol::ServerNotification;
-use codex_app_server_protocol::ServerRequestReplayDeniedResponse;
+use codex_app_server_protocol::ServerRequestPayload;
+use codex_app_server_protocol::ServerRequest;
 use codex_app_server_protocol::ServerRequestReplayDenialReason;
+use codex_app_server_protocol::ServerRequestReplayDeniedResponse;
 use codex_app_server_protocol::ServerRequestReplayNonRecoverableClassification;
 use codex_app_server_protocol::ServerRequestReplayNonRecoverableResponse;
 use codex_app_server_protocol::ServerRequestReplayParams;
+use codex_app_server_protocol::ServerRequestReplayReissuedResponse;
 use codex_app_server_protocol::ServerRequestReplayResponse;
 use codex_app_server_protocol::ServerRequestResolvedNotification;
 use codex_app_server_protocol::SkillSummary;
@@ -457,9 +462,6 @@ use tracing::info;
 use tracing::warn;
 use uuid::Uuid;
 
-#[cfg(test)]
-use codex_app_server_protocol::ServerRequest;
-
 mod account_processor;
 mod apps_processor;
 mod catalog_processor;
@@ -522,6 +524,87 @@ fn resolve_request_cwd(cwd: Option<PathBuf>) -> Result<Option<AbsolutePathBuf>, 
             .map_err(|err| invalid_request(format!("invalid cwd: {err}")))
     })
     .transpose()
+}
+
+const REPLAYABLE_DYNAMIC_TOOL_ALLOWLIST: &[(&str, &str)] =
+    &[("repoReview", "list_roots"), ("repoReview", "search_text")];
+
+fn replay_missing_metadata(params: &ServerRequestReplayParams) -> bool {
+    params.server_name.trim().is_empty()
+        || params.tool_identity.trim().is_empty()
+        || params.request_digest.trim().is_empty()
+        || params.replay_reason.trim().is_empty()
+        || params.normalized_tool_arguments.is_null()
+        || params.requested_schema.is_null()
+        || params.tool_identity.split_once('.').is_none()
+}
+
+fn replay_allowlisted_tool(server_name: &str, tool_name: &str) -> bool {
+    REPLAYABLE_DYNAMIC_TOOL_ALLOWLIST
+        .iter()
+        .any(|(allowed_server, allowed_tool)| {
+            server_name == *allowed_server && tool_name == *allowed_tool
+        })
+}
+
+fn replay_scope_matches(
+    params: &ServerRequestReplayParams,
+    namespace: Option<&str>,
+    tool: &str,
+    arguments: &serde_json::Value,
+) -> bool {
+    let Some((identity_server_name, identity_tool_name)) = params.tool_identity.split_once('.')
+    else {
+        return false;
+    };
+
+    namespace == Some(params.server_name.as_str())
+        && params.server_name == identity_server_name
+        && tool == identity_tool_name
+        && &params.normalized_tool_arguments == arguments
+}
+
+fn replay_denied(
+    params: &ServerRequestReplayParams,
+    denial_reason: ServerRequestReplayDenialReason,
+) -> ServerRequestReplayResponse {
+    ServerRequestReplayResponse::Denied(ServerRequestReplayDeniedResponse {
+        original_request_id: params.original_request_id.clone(),
+        thread_id: params.thread_id.clone(),
+        turn_id: params.turn_id.clone(),
+        item_id: params.item_id.clone(),
+        request_digest: params.request_digest.clone(),
+        denial_reason,
+    })
+}
+
+fn replay_non_recoverable(
+    params: &ServerRequestReplayParams,
+    non_recoverable_classification: ServerRequestReplayNonRecoverableClassification,
+) -> ServerRequestReplayResponse {
+    ServerRequestReplayResponse::NonRecoverable(ServerRequestReplayNonRecoverableResponse {
+        original_request_id: params.original_request_id.clone(),
+        thread_id: params.thread_id.clone(),
+        turn_id: params.turn_id.clone(),
+        item_id: params.item_id.clone(),
+        request_digest: params.request_digest.clone(),
+        non_recoverable_classification,
+    })
+}
+
+fn pending_dynamic_tool_request_for_item<'a>(
+    requests: &'a [ServerRequest],
+    turn_id: &str,
+    item_id: &str,
+) -> Option<(&'a RequestId, &'a DynamicToolCallParams)> {
+    requests.iter().find_map(|request| match request {
+        ServerRequest::DynamicToolCall { request_id, params }
+            if params.turn_id == turn_id && params.call_id == item_id =>
+        {
+            Some((request_id, params))
+        }
+        _ => None,
+    })
 }
 
 fn resolve_runtime_workspace_roots(workspace_roots: Vec<AbsolutePathBuf>) -> Vec<AbsolutePathBuf> {
