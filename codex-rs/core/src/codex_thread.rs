@@ -11,6 +11,7 @@ use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::config_types::WindowsSandboxLevel;
+use codex_protocol::dynamic_tools::DynamicToolSpec;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::mcp::CallToolResult;
@@ -446,11 +447,12 @@ impl CodexThread {
             .await
         {
             Some(turn_context) => turn_context,
-            None => self
-                .codex
-                .session
-                .new_default_turn_with_sub_id(event.turn_id.clone())
-                .await,
+            None => {
+                self.codex
+                    .session
+                    .new_default_turn_with_sub_id(event.turn_id.clone())
+                    .await
+            }
         };
 
         self.codex
@@ -535,6 +537,10 @@ impl CodexThread {
 
     pub async fn config_snapshot(&self) -> ThreadConfigSnapshot {
         self.codex.thread_config_snapshot().await
+    }
+
+    pub async fn dynamic_tools(&self) -> Vec<DynamicToolSpec> {
+        self.codex.thread_dynamic_tools().await
     }
 
     /// Returns the files that supplied the thread's loaded model instructions.

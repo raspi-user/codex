@@ -801,6 +801,11 @@ impl Codex {
         state.session_configuration.thread_config_snapshot()
     }
 
+    pub(crate) async fn thread_dynamic_tools(&self) -> Vec<DynamicToolSpec> {
+        let state = self.session.state.lock().await;
+        state.session_configuration.dynamic_tools.clone()
+    }
+
     pub(crate) async fn instruction_sources(&self) -> Vec<AbsolutePathBuf> {
         let state = self.session.state.lock().await;
         state

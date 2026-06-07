@@ -158,8 +158,8 @@ use codex_app_server_protocol::SandboxMode;
 use codex_app_server_protocol::SendAddCreditsNudgeEmailParams;
 use codex_app_server_protocol::SendAddCreditsNudgeEmailResponse;
 use codex_app_server_protocol::ServerNotification;
-use codex_app_server_protocol::ServerRequestPayload;
 use codex_app_server_protocol::ServerRequest;
+use codex_app_server_protocol::ServerRequestPayload;
 use codex_app_server_protocol::ServerRequestReplayDenialReason;
 use codex_app_server_protocol::ServerRequestReplayDeniedResponse;
 use codex_app_server_protocol::ServerRequestReplayNonRecoverableClassification;
@@ -532,7 +532,6 @@ const REPLAYABLE_DYNAMIC_TOOL_ALLOWLIST: &[(&str, &str)] =
 fn replay_missing_metadata(params: &ServerRequestReplayParams) -> bool {
     params.server_name.trim().is_empty()
         || params.tool_identity.trim().is_empty()
-        || params.request_digest.trim().is_empty()
         || params.replay_reason.trim().is_empty()
         || params.normalized_tool_arguments.is_null()
         || params.requested_schema.is_null()
@@ -562,6 +561,18 @@ fn replay_scope_matches(
         && params.server_name == identity_server_name
         && tool == identity_tool_name
         && &params.normalized_tool_arguments == arguments
+}
+
+fn replay_requested_schema_matches(
+    params: &ServerRequestReplayParams,
+    dynamic_tools: &[CoreDynamicToolSpec],
+    namespace: Option<&str>,
+    tool: &str,
+) -> bool {
+    dynamic_tools
+        .iter()
+        .find(|spec| spec.namespace.as_deref() == namespace && spec.name == tool)
+        .is_some_and(|spec| spec.input_schema == params.requested_schema)
 }
 
 fn replay_denied(

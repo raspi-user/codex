@@ -699,10 +699,8 @@ fn process_request_denies_server_request_replay_with_missing_metadata() -> Resul
                 normalized_tool_arguments: json!({
                     "query": "needle",
                 }),
-                requested_schema: json!({
-                    "type": "object",
-                }),
-                request_digest: String::new(),
+                requested_schema: serde_json::Value::Null,
+                request_digest: "digest_missing_schema".to_string(),
                 replay_reason: "restart_reissue".to_string(),
             })?),
             trace: None,
@@ -728,8 +726,67 @@ fn process_request_denies_server_request_replay_with_missing_metadata() -> Resul
                     thread_id: start.thread.id,
                     turn_id: "turn_456".to_string(),
                     item_id: "item_789".to_string(),
-                    request_digest: String::new(),
+                    request_digest: "digest_missing_schema".to_string(),
                     denial_reason: ServerRequestReplayDenialReason::ReplayMetadataMissing,
+                }
+            )
+        );
+
+        harness.shutdown().await;
+        Ok(())
+    })
+}
+
+#[test]
+fn process_request_treats_request_digest_as_informational_for_server_request_replay() -> Result<()>
+{
+    run_current_thread_test_with_stack("server-request-replay-digest-informational", async move {
+        let mut harness = TracingHarness::new().await?;
+        let start = harness.start_thread(40, None).await;
+        let replay_request = JSONRPCRequest {
+            method: "serverRequest/replay".to_string(),
+            id: RequestId::Integer(41),
+            params: Some(serde_json::to_value(ServerRequestReplayParams {
+                original_request_id: RequestId::Integer(11),
+                thread_id: start.thread.id.clone(),
+                turn_id: "turn_456".to_string(),
+                item_id: "item_789".to_string(),
+                server_name: "repoReview".to_string(),
+                tool_identity: "repoReview.search_text".to_string(),
+                normalized_tool_arguments: json!({
+                    "query": "needle",
+                }),
+                requested_schema: json!({
+                    "type": "object",
+                }),
+                request_digest: String::new(),
+                replay_reason: "restart_reissue".to_string(),
+            })?),
+            trace: None,
+        };
+
+        harness
+            .processor
+            .process_request(
+                TEST_CONNECTION_ID,
+                replay_request,
+                &AppServerTransport::Stdio,
+                Arc::clone(&harness.session),
+            )
+            .await;
+
+        let response: ServerRequestReplayResponse =
+            read_response(&mut harness.outgoing_rx, 41).await;
+        assert_eq!(
+            response,
+            ServerRequestReplayResponse::Denied(
+                codex_app_server_protocol::ServerRequestReplayDeniedResponse {
+                    original_request_id: RequestId::Integer(11),
+                    thread_id: start.thread.id,
+                    turn_id: "turn_456".to_string(),
+                    item_id: "item_789".to_string(),
+                    request_digest: String::new(),
+                    denial_reason: ServerRequestReplayDenialReason::ReplayNotSupported,
                 }
             )
         );

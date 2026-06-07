@@ -793,6 +793,19 @@ impl ThreadRequestProcessor {
             ));
         }
 
+        let dynamic_tools = loaded_thread.dynamic_tools().await;
+        if !replay_requested_schema_matches(
+            &params,
+            dynamic_tools.as_slice(),
+            namespace.as_deref(),
+            tool.as_str(),
+        ) {
+            return Ok(replay_denied(
+                &params,
+                ServerRequestReplayDenialReason::ScopeMismatch,
+            ));
+        }
+
         match status {
             DynamicToolCallStatus::InProgress => {}
             DynamicToolCallStatus::Completed | DynamicToolCallStatus::Failed => {
